@@ -143,6 +143,7 @@ class Build {
         'no_zerotier',
         'no_fake_tcp',
         'no_naive',
+        'no_tsubasa',
         'with_low_memory',
       ]);
     } else {

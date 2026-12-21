@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+//go:build !no_tsubasa
+
 package tsubasanetstack
 
 import (
@@ -9,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip"
@@ -35,6 +38,9 @@ type Originator struct {
 	out      func([]byte) error
 	resolver *net.Resolver
 	dnsAddr  tcpip.FullAddress
+
+	mu     sync.RWMutex
+	closed bool
 }
 
 // NewOriginator builds the stack. local is the inner (tun-addr) source address
@@ -133,6 +139,11 @@ func (o *Originator) Inject(pkt []byte) {
 	default:
 		return
 	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if o.closed {
+		return
+	}
 	pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(pkt)})
 	o.ep.InjectInbound(proto, pkb)
 	pkb.DecRef()
@@ -152,8 +163,15 @@ func (o *Originator) Run(ctx context.Context) {
 	}
 }
 
-// Close releases the stack.
+// Close releases the stack. It is safe to call more than once.
 func (o *Originator) Close() {
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return
+	}
+	o.closed = true
+	o.mu.Unlock()
 	o.ep.Close()
 	o.stack.Close()
 }

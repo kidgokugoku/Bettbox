@@ -2,9 +2,8 @@ module github.com/metacubex/mihomo
 
 go 1.27.3
 
-// lastest version compatible with golang1.20
 require (
-	github.com/AFK-in-RL/tsubasa v1.300.7
+	github.com/AFK-in-RL/tsubasa v1.301.1
 	github.com/bahlo/generic-list-go v0.2.0
 	github.com/coreos/go-iptables v0.8.0
 	github.com/dlclark/regexp2 v1.12.0

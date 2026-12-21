@@ -28,7 +28,7 @@ require (
 )
 
 require (
-	github.com/AFK-in-RL/tsubasa v1.300.7 // indirect
+	github.com/AFK-in-RL/tsubasa v1.301.1 // indirect
 	github.com/RyuaNerin/go-krypto v1.3.0 // indirect
 	github.com/Yawning/aez v0.0.0-20211027044916-e49e68abd344 // indirect
 	github.com/ajg/form v1.7.1 // indirect
