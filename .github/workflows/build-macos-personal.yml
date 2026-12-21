@@ -1,0 +1,97 @@
+name: Build macOS Personal (Artifact Only)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/tsubasa-outbound
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-macos-personal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos-arm64-standard:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Setup Golang
+        uses: actions/setup-go@v6
+        with:
+          go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          go-version: '1.27'
+          cache-dependency-path: core/go.sum
+
+      - name: Select Xcode
+        run: |
+          XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$XCODE" ]; then
+            XCODE="$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          fi
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+          cache-key: flutter-macos-arm64-${{ hashFiles('**/pubspec.lock') }}
+          flutter-version-file: '.fvmrc'
+
+      - name: Disable Swift Package Manager
+        run: flutter config --no-enable-swift-package-manager
+
+      - name: Build Core
+        run: |
+          flutter pub get
+          dart ./setup.dart macos --arch arm64 --out core-only --standard --env stable
+
+      - name: Install Pods
+        working-directory: macos
+        run: pod install --repo-update
+
+      - name: Build macOS App
+        run: |
+          FLUTTER_MACOS_ARM64_ONLY=true flutter build macos --release \
+            --dart-define=APP_ENV=stable \
+            --dart-define=APP_STANDARD=true \
+            --dart-define=APP_ASSET_SUFFIX=macos-arm64-standard.dmg
+
+      - name: Verify Core and Package App
+        run: |
+          APP="build/macos/Build/Products/Release/Bettbox.app"
+          test -d "$APP"
+          CORE="$APP/Contents/Resources/BettboxCore"
+          if [ ! -f "$CORE" ]; then
+            CORE="$(find "$APP" -name BettboxCore -type f | head -1)"
+          fi
+          test -n "$CORE"
+          strings "$CORE" | grep -q 'github.com/AFK-in-RL/tsubasa'
+          codesign --verify --deep --strict "$APP"
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "$APP" dist/Bettbox-macos-arm64-standard.app.zip
+
+      - name: Upload App Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Bettbox-macos-arm64-standard-app
+          path: dist/Bettbox-macos-arm64-standard.app.zip
+          archive: false
+          overwrite: true
+          retention-days: 7
+          if-no-files-found: error

@@ -27,9 +27,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/dialer"
@@ -48,6 +50,16 @@ const (
 	defaultTsubasaTunIP   = "10.9.0.2"
 	defaultTsubasaDNS     = "1.1.1.1"
 	defaultTsubasaTunMTU  = 1420
+
+	tsubasaUDPFlowIdle = 60 * time.Second
+	tsubasaMaxUDPFlows = 256
+)
+
+var (
+	// Limit concurrent Argon2id (~64 MiB) derivations across all Tsubasa instances.
+	tsubasaPSKSem         = make(chan struct{}, 2)
+	fakeTCPSupported      = func() bool { return runtime.GOOS == "linux" || runtime.GOOS == "windows" }
+	autoInitialUDPTimeout = 10 * time.Second
 )
 
 type TsubasaOption struct {
@@ -218,41 +230,55 @@ func (s *tsubasaSession) dialTCP(ctx context.Context, addr string) (net.Conn, er
 	return s.origin.DialContext(ctx, "tcp", addr)
 }
 
-func (s *tsubasaSession) openUDP(ctx context.Context, addr string) (relay.DatagramFlow, error) {
-	if s.udp != nil && s.udp.DatagramsAvailable() {
+func (s *tsubasaSession) usesDatagrams() bool {
+	return s.udp != nil && s.udp.DatagramsAvailable()
+}
+
+func (s *tsubasaSession) openUDP(ctx context.Context, addr string) (relay.DatagramFlow, bool, error) {
+	if s.usesDatagrams() {
 		f, err := s.udp.OpenUDP(addr)
 		if err == nil {
-			return f, nil
+			return f, false, nil
 		}
 		if !errors.Is(err, relay.ErrNoStreams) {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	// Packet mode: a connected UDP socket inside the tunnel.
 	conn, err := s.origin.DialContext(ctx, "udp", addr)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &tsubasaConnFlow{conn: conn}, nil
+	return &tsubasaConnFlow{conn: conn}, true, nil
 }
 
 // tsubasaConnFlow adapts a connected UDP net.Conn to relay.DatagramFlow.
-type tsubasaConnFlow struct{ conn net.Conn }
+type tsubasaConnFlow struct {
+	conn net.Conn
+	buf  []byte
+}
 
 func (f *tsubasaConnFlow) SendDatagram(p []byte) error {
 	_, err := f.conn.Write(p)
 	return err
 }
 func (f *tsubasaConnFlow) ReadDatagram() ([]byte, error) {
-	buf := make([]byte, 65535)
-	n, err := f.conn.Read(buf)
+	if f.buf == nil {
+		f.buf = make([]byte, 65535)
+	}
+	n, err := f.conn.Read(f.buf)
 	if err != nil {
 		return nil, err
 	}
-	return buf[:n], nil
+	out := make([]byte, n)
+	copy(out, f.buf[:n])
+	return out, nil
 }
 func (f *tsubasaConnFlow) SetReadDeadline(t time.Time) error {
 	return f.conn.SetReadDeadline(t)
+}
+func (f *tsubasaConnFlow) SetWriteDeadline(t time.Time) error {
+	return f.conn.SetWriteDeadline(t)
 }
 func (f *tsubasaConnFlow) Close() error { return f.conn.Close() }
 
@@ -268,8 +294,8 @@ type Tsubasa struct {
 	cancel context.CancelFunc
 	idle   *idleCloser
 
-	pskOnce sync.Once
-	psk     []byte
+	pskMu sync.Mutex
+	psk   []byte
 
 	mu      sync.Mutex
 	session *tsubasaSession
@@ -419,8 +445,40 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 	if option.MTU < 0 {
 		return nil, errors.New("tsubasa: mtu must not be negative")
 	}
-	if option.Transport == "tcp" && option.Paths > 1 {
-		return nil, errors.New("tsubasa: paths > 1 is not supported with transport: tcp")
+	if option.Paths < 0 {
+		return nil, errors.New("tsubasa: paths must not be negative")
+	}
+	if option.Transport == "faketcp" || option.Transport == "auto" {
+		if !fakeTCPSupported() {
+			return nil, fmt.Errorf("tsubasa: transport %q is only supported on Linux and Windows", option.Transport)
+		}
+		if option.Interface != "" || option.RoutingMark != 0 {
+			return nil, fmt.Errorf("tsubasa: transport %q does not support interface-name or routing-mark", option.Transport)
+		}
+	}
+	if option.Transport == "tcp" {
+		switch {
+		case option.FEC:
+			return nil, errors.New("tsubasa: fec is not supported with transport: tcp")
+		case option.Obfs || option.ObfsPrefix != "":
+			return nil, errors.New("tsubasa: obfs/obfs-prefix is not supported with transport: tcp")
+		case option.CC:
+			return nil, errors.New("tsubasa: cc is not supported with transport: tcp")
+		case option.Paths > 1:
+			return nil, errors.New("tsubasa: paths > 1 is not supported with transport: tcp")
+		case option.MTU != 0:
+			return nil, errors.New("tsubasa: mtu is not supported with transport: tcp")
+		case option.Window != "":
+			return nil, errors.New("tsubasa: window is not supported with transport: tcp")
+		case option.Policy != "":
+			return nil, errors.New("tsubasa: policy is not supported with transport: tcp")
+		case option.Calibrate != nil:
+			return nil, errors.New("tsubasa: calibrate is not supported with transport: tcp")
+		case option.Keepalive != 0:
+			return nil, errors.New("tsubasa: keepalive is not supported with transport: tcp")
+		case option.Look == "quic":
+			return nil, errors.New("tsubasa: look \"quic\" is not supported with transport: tcp")
+		}
 	}
 	tunAddr, tunAddr6, err := parseTunAddrs(option.TunAddr)
 	if err != nil {
@@ -470,13 +528,91 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 	return t, nil
 }
 
-func (t *Tsubasa) ensurePSK() []byte {
-	t.pskOnce.Do(func() {
-		// DerivePSK is Argon2id with 64 MiB by design; yamabiko derives
-		// the same way (pskFor), so the password matches the server's.
-		t.psk = crypto.DerivePSK(t.option.Password)
-	})
-	return t.psk
+func (t *Tsubasa) ensurePSK(ctx context.Context) ([]byte, error) {
+	t.pskMu.Lock()
+	if t.psk != nil {
+		psk := t.psk
+		t.pskMu.Unlock()
+		return psk, nil
+	}
+	t.pskMu.Unlock()
+
+	select {
+	case tsubasaPSKSem <- struct{}{}:
+		defer func() { <-tsubasaPSKSem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	t.pskMu.Lock()
+	if t.psk != nil {
+		psk := t.psk
+		t.pskMu.Unlock()
+		return psk, nil
+	}
+	t.pskMu.Unlock()
+
+	// DerivePSK is Argon2id with 64 MiB by design; yamabiko derives
+	// the same way (pskFor), so the password matches the server's.
+	derived := crypto.DerivePSK(t.option.Password)
+
+	t.pskMu.Lock()
+	if t.psk == nil {
+		t.psk = derived
+	}
+	psk := t.psk
+	t.pskMu.Unlock()
+	return psk, nil
+}
+
+func (t *Tsubasa) startedSession() *tsubasaSession {
+	t.mu.Lock()
+	s := t.session
+	t.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	select {
+	case <-s.started:
+		if s.startErr != nil {
+			return nil
+		}
+		return s
+	default:
+		return nil
+	}
+}
+
+func (t *Tsubasa) resolveUDPWithSession(ctx context.Context, s *tsubasaSession, metadata *C.Metadata) error {
+	if metadata.Resolved() || metadata.Host == "" {
+		return nil
+	}
+	if s != nil && !s.usesDatagrams() {
+		ip, err := s.origin.ResolveIP(ctx, metadata.Host)
+		if err != nil {
+			return fmt.Errorf("can't resolve ip: %w", err)
+		}
+		metadata.DstIP = ip
+		return nil
+	}
+	return t.Base.ResolveUDP(ctx, metadata)
+}
+
+func (t *Tsubasa) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+	if metadata.Resolved() || metadata.Host == "" {
+		return nil
+	}
+	s := t.startedSession()
+	if s == nil && t.option.Transport == "tcp" {
+		t.idle.acquire()
+		defer t.idle.release()
+		var err error
+		s, err = t.ensureClient(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	return t.resolveUDPWithSession(ctx, s, metadata)
 }
 
 func (t *Tsubasa) dropSession(s *tsubasaSession) {
@@ -545,7 +681,12 @@ func (t *Tsubasa) initAndStart(s *tsubasaSession) {
 		s.close()
 	}
 
-	cfg, err := opt.relayConfig(t.ensurePSK())
+	psk, err := t.ensurePSK(s.ctx)
+	if err != nil {
+		fail(err)
+		return
+	}
+	cfg, err := opt.relayConfig(psk)
 	if err != nil {
 		fail(err)
 		return
@@ -611,6 +752,16 @@ func (t *Tsubasa) initAndStart(s *tsubasaSession) {
 			fail(fmt.Errorf("resolve server: %w", rerr))
 			return
 		}
+		if opt.Transport == "faketcp" || opt.Transport == "auto" {
+			if !udpAddr.AddrPort().Addr().Unmap().Is4() {
+				fail(fmt.Errorf("transport %q requires an IPv4 server address", opt.Transport))
+				return
+			}
+			if dialer.DefaultSocketHook != nil || dialer.DefaultInterface.Load() != "" || dialer.DefaultRoutingMark.Load() != 0 {
+				fail(fmt.Errorf("transport %q does not support global socket hook, default interface, or default routing mark", opt.Transport))
+				return
+			}
+		}
 		cfg.Control = dialer.NewSocketControl(udpAddr.AddrPort().Addr(), t.DialOptions()...)
 		keepalive := time.Duration(opt.Keepalive) * time.Second
 		if opt.Keepalive == 0 {
@@ -618,7 +769,38 @@ func (t *Tsubasa) initAndStart(s *tsubasaSession) {
 		}
 		uc := relay.NewPacketClient(app, []*net.UDPAddr{udpAddr}, cfg, keepalive)
 		s.udp = uc
-		err = uc.Start(s.ctx)
+		if opt.Transport == "auto" {
+			udpCtx, udpCancel := context.WithCancel(s.ctx)
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- uc.Start(udpCtx)
+			}()
+			timer := time.NewTimer(autoInitialUDPTimeout)
+			select {
+			case err = <-errCh:
+				timer.Stop()
+				udpCancel()
+			case <-s.ctx.Done():
+				timer.Stop()
+				udpCancel()
+				<-errCh
+				uc.Wait()
+				fail(s.ctx.Err())
+				return
+			case <-timer.C:
+				udpCancel()
+				<-errCh
+				uc.Wait()
+				log.Debugln("[Tsubasa](%s) initial UDP handshake timed out after %s; falling back to faketcp", t.Name(), autoInitialUDPTimeout)
+				fbCfg := cfg
+				fbCfg.Transport = "faketcp"
+				fc := relay.NewPacketClient(app, []*net.UDPAddr{udpAddr}, fbCfg, keepalive)
+				s.udp = fc
+				err = fc.Start(s.ctx)
+			}
+		} else {
+			err = uc.Start(s.ctx)
+		}
 	}
 
 	if err != nil {
@@ -649,12 +831,13 @@ func (t *Tsubasa) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn
 }
 
 func (t *Tsubasa) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
-	if err := t.ResolveUDP(ctx, metadata); err != nil {
-		return nil, err
-	}
 	t.idle.acquire()
 	client, err := t.ensureClient(ctx)
 	if err != nil {
+		t.idle.release()
+		return nil, err
+	}
+	if err := t.resolveUDPWithSession(ctx, client, metadata); err != nil {
 		t.idle.release()
 		return nil, err
 	}
@@ -688,16 +871,38 @@ func (t *Tsubasa) Close() error {
 	return nil
 }
 
+type tsubasaFlowEntry struct {
+	key        string
+	flow       relay.DatagramFlow
+	packetMode bool
+	lastActive atomic.Int64
+	closeOnce  sync.Once
+}
+
+func (e *tsubasaFlowEntry) touch() {
+	e.lastActive.Store(time.Now().UnixNano())
+}
+
+func (e *tsubasaFlowEntry) close() {
+	e.closeOnce.Do(func() {
+		_ = e.flow.Close()
+	})
+}
+
 // tsubasaPacketConn adapts per-target datagram flows to net.PacketConn:
 // WriteTo opens (or reuses) a flow to that target, ReadFrom multiplexes
 // the flows' replies.
 type tsubasaPacketConn struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	client *tsubasaSession
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopParent func() bool
+	client     *tsubasaSession
+
+	flowIdle time.Duration
+	maxFlows int
 
 	mu     sync.Mutex
-	flows  map[string]relay.DatagramFlow
+	flows  map[string]*tsubasaFlowEntry
 	closed bool
 
 	recv chan tsubasaDatagram
@@ -706,6 +911,9 @@ type tsubasaPacketConn struct {
 	readDeadlineMu sync.Mutex
 	readDeadline   time.Time
 	deadlineCh     chan struct{}
+
+	writeDeadlineMu sync.Mutex
+	writeDeadline   time.Time
 }
 
 type tsubasaDatagram struct {
@@ -714,64 +922,116 @@ type tsubasaDatagram struct {
 }
 
 func newTsubasaPacketConn(ctx context.Context, cancel context.CancelFunc, client *tsubasaSession) *tsubasaPacketConn {
-	return &tsubasaPacketConn{
+	pc := &tsubasaPacketConn{
 		ctx:        ctx,
 		cancel:     cancel,
 		client:     client,
-		flows:      make(map[string]relay.DatagramFlow),
+		flows:      make(map[string]*tsubasaFlowEntry),
 		recv:       make(chan tsubasaDatagram, 64),
 		done:       make(chan struct{}),
 		deadlineCh: make(chan struct{}),
+		flowIdle:   tsubasaUDPFlowIdle,
+		maxFlows:   tsubasaMaxUDPFlows,
 	}
+	if ctx != nil {
+		pc.stopParent = context.AfterFunc(ctx, func() {
+			_ = pc.Close()
+		})
+	}
+	return pc
 }
 
-func (pc *tsubasaPacketConn) flowFor(addr net.Addr) (relay.DatagramFlow, error) {
+func (pc *tsubasaPacketConn) flowFor(ctx context.Context, addr net.Addr) (*tsubasaFlowEntry, error) {
 	key := addr.String()
 	pc.mu.Lock()
 	if pc.closed {
 		pc.mu.Unlock()
 		return nil, net.ErrClosed
 	}
-	if f, ok := pc.flows[key]; ok {
+	if e, ok := pc.flows[key]; ok {
+		e.touch()
 		pc.mu.Unlock()
-		return f, nil
+		return e, nil
 	}
 	pc.mu.Unlock()
 
-	f, err := pc.client.openUDP(pc.ctx, key)
+	f, packetMode, err := pc.client.openUDP(ctx, key)
 	if err != nil {
 		return nil, err
 	}
+	e := &tsubasaFlowEntry{
+		key:        key,
+		flow:       f,
+		packetMode: packetMode,
+	}
+	e.touch()
 
 	pc.mu.Lock()
 	if pc.closed {
 		pc.mu.Unlock()
-		_ = f.Close()
+		e.close()
 		return nil, net.ErrClosed
 	}
 	if existing, ok := pc.flows[key]; ok {
+		existing.touch()
 		pc.mu.Unlock()
-		_ = f.Close()
+		e.close()
 		return existing, nil
 	}
-	pc.flows[key] = f
+	var evict *tsubasaFlowEntry
+	if pc.maxFlows > 0 && len(pc.flows) >= pc.maxFlows {
+		var oldest *tsubasaFlowEntry
+		for _, cur := range pc.flows {
+			if oldest == nil || cur.lastActive.Load() < oldest.lastActive.Load() {
+				oldest = cur
+			}
+		}
+		if oldest != nil {
+			delete(pc.flows, oldest.key)
+			evict = oldest
+		}
+	}
+	pc.flows[key] = e
 	pc.mu.Unlock()
 
-	go pc.pump(key, f, addr)
-	return f, nil
+	if evict != nil {
+		evict.close()
+	}
+	go pc.pump(e, addr)
+	return e, nil
 }
 
-func (pc *tsubasaPacketConn) pump(key string, f relay.DatagramFlow, addr net.Addr) {
+func (pc *tsubasaPacketConn) pump(e *tsubasaFlowEntry, addr net.Addr) {
+	defer func() {
+		pc.mu.Lock()
+		if pc.flows[e.key] == e {
+			delete(pc.flows, e.key)
+		}
+		pc.mu.Unlock()
+		e.close()
+	}()
 	for {
-		data, err := f.ReadDatagram()
+		if e.packetMode && pc.flowIdle > 0 {
+			_ = e.flow.SetReadDeadline(time.Now().Add(pc.flowIdle))
+		}
+		data, err := e.flow.ReadDatagram()
 		if err != nil {
-			pc.mu.Lock()
-			if pc.flows[key] == f {
-				delete(pc.flows, key)
+			if e.packetMode && pc.flowIdle > 0 {
+				var ne net.Error
+				if errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+					select {
+					case <-pc.done:
+						return
+					default:
+					}
+					if time.Since(time.Unix(0, e.lastActive.Load())) < pc.flowIdle {
+						continue
+					}
+				}
 			}
-			pc.mu.Unlock()
 			return
 		}
+		e.touch()
 		select {
 		case pc.recv <- tsubasaDatagram{data: data, addr: addr}:
 		case <-pc.done:
@@ -824,12 +1084,45 @@ func (pc *tsubasaPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
+func (pc *tsubasaPacketConn) getWriteDeadline() time.Time {
+	pc.writeDeadlineMu.Lock()
+	defer pc.writeDeadlineMu.Unlock()
+	return pc.writeDeadline
+}
+
 func (pc *tsubasaPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	f, err := pc.flowFor(addr)
+	select {
+	case <-pc.done:
+		return 0, net.ErrClosed
+	default:
+	}
+	wd := pc.getWriteDeadline()
+	if !wd.IsZero() && !time.Now().Before(wd) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	wctx := pc.ctx
+	var cancel context.CancelFunc
+	if !wd.IsZero() {
+		wctx, cancel = context.WithDeadline(pc.ctx, wd)
+		defer cancel()
+	}
+	e, err := pc.flowFor(wctx, addr)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && !wd.IsZero() {
+			return 0, os.ErrDeadlineExceeded
+		}
+		select {
+		case <-pc.done:
+			return 0, net.ErrClosed
+		default:
+		}
 		return 0, err
 	}
-	if err := f.SendDatagram(p); err != nil {
+	e.touch()
+	if setter, ok := e.flow.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = setter.SetWriteDeadline(wd)
+	}
+	if err := e.flow.SendDatagram(p); err != nil {
 		if errors.Is(err, relay.ErrDatagramTooLarge) {
 			// Lost like a datagram past the path MTU; the flow goes on.
 			return len(p), nil
@@ -846,15 +1139,23 @@ func (pc *tsubasaPacketConn) Close() error {
 		return nil
 	}
 	pc.closed = true
-	flows := pc.flows
-	pc.flows = make(map[string]relay.DatagramFlow)
+	entries := make([]*tsubasaFlowEntry, 0, len(pc.flows))
+	for _, e := range pc.flows {
+		entries = append(entries, e)
+	}
+	pc.flows = make(map[string]*tsubasaFlowEntry)
+	stopParent := pc.stopParent
+	pc.stopParent = nil
 	pc.mu.Unlock()
+	if stopParent != nil {
+		stopParent()
+	}
 	if pc.cancel != nil {
 		pc.cancel()
 	}
 	close(pc.done)
-	for _, f := range flows {
-		_ = f.Close()
+	for _, e := range entries {
+		e.close()
 	}
 	return nil
 }
@@ -864,7 +1165,12 @@ func (pc *tsubasaPacketConn) LocalAddr() net.Addr {
 }
 
 func (pc *tsubasaPacketConn) SetDeadline(t time.Time) error {
-	return pc.SetReadDeadline(t)
+	rerr := pc.SetReadDeadline(t)
+	werr := pc.SetWriteDeadline(t)
+	if rerr != nil {
+		return rerr
+	}
+	return werr
 }
 
 func (pc *tsubasaPacketConn) SetReadDeadline(t time.Time) error {
@@ -876,4 +1182,21 @@ func (pc *tsubasaPacketConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-func (pc *tsubasaPacketConn) SetWriteDeadline(time.Time) error { return nil }
+func (pc *tsubasaPacketConn) SetWriteDeadline(t time.Time) error {
+	pc.writeDeadlineMu.Lock()
+	pc.writeDeadline = t
+	pc.writeDeadlineMu.Unlock()
+
+	pc.mu.Lock()
+	entries := make([]*tsubasaFlowEntry, 0, len(pc.flows))
+	for _, e := range pc.flows {
+		entries = append(entries, e)
+	}
+	pc.mu.Unlock()
+	for _, e := range entries {
+		if setter, ok := e.flow.(interface{ SetWriteDeadline(time.Time) error }); ok {
+			_ = setter.SetWriteDeadline(t)
+		}
+	}
+	return nil
+}

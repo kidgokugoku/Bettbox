@@ -176,6 +176,29 @@ func (o *Originator) Close() {
 	o.stack.Close()
 }
 
+// ResolveIP resolves host to an IPv4 address through the originator's tunnel
+// DNS resolver so packet-mode UDP lookups do not leak to the local resolver.
+func (o *Originator) ResolveIP(ctx context.Context, host string) (netip.Addr, error) {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap(), nil
+	}
+	if o.resolver == nil {
+		return netip.Addr{}, errors.New("netstack: no resolver for domain target")
+	}
+	ips, err := o.resolver.LookupIP(ctx, "ip4", host)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("netstack: resolve %s: %w", host, err)
+	}
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			if addr, ok := netip.AddrFromSlice(v4); ok {
+				return addr.Unmap(), nil
+			}
+		}
+	}
+	return netip.Addr{}, errors.New("netstack: resolve " + host + ": no A record")
+}
+
 // DialContext opens a TCP connection, or a connected UDP socket, to addr
 // (host:port) through the tunnel. Domains are resolved via the configured
 // overseas resolver (through the tunnel).

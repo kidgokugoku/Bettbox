@@ -36,14 +36,15 @@ No UI editor form yet; add the node via YAML profile or subscription.
 Run the tsubasa exit on your server:
 
 ```sh
-tsubasa-tun -gateway -streams
+TSUBASA_PASSWORD="..." tsubasa-tun -mode server -listen :15300 -tun-addr 10.9.0.1/24 -gateway -streams -fec
 ```
 
-(needs root/TUN on the exit). `-streams` enables per-connection
-reliable streams: TCP targets are dialed at the exit (hostnames
-resolved there) and UDP uses datagram flows. Without `-streams`,
-traffic is carried as raw IP packets through a userspace netstack
-(using `tun-addr` and `dns`).
+(needs root/TUN on the exit; omit `-fec` if disabled on the client, and
+set the same password via `TSUBASA_PASSWORD` or peers config). `-streams`
+enables per-connection reliable streams: TCP targets are dialed at the
+exit (hostnames resolved there) and UDP uses datagram flows. Without
+`-streams`, traffic is carried as raw IP packets through a userspace
+netstack (using `tun-addr` and `dns`).
 
 If clients use `transport: tcp`, the exit also needs
 `-tcp-listen :443` (or another port), the node's `port` must point
@@ -53,12 +54,18 @@ at it, and `tun-addr` must match the server's tunnel subnet.
 
 - `udp` (default): native UDP wire; supports `fec`, `paths`
   multipath, and streams/datagrams when the server offers them.
-- `faketcp` / `auto`: UDP blocked on the path; fake-TCP or automatic
-  fallback.
+- `faketcp` / `auto`: supported on Linux and Windows only with an IPv4
+  server address. They bypass `interface-name`, `routing-mark`, and
+  global socket hooks/defaults, so configs combining them with those
+  routing constraints are rejected. On `auto`, if the initial UDP
+  handshake does not complete within 10s, the client falls back to
+  `faketcp`.
 - `tcp`: IP packets over a TCP/TLS connection via netstack. Works
   where UDP is blocked, but TCP-over-TCP can degrade badly on lossy
   paths; streams are not used on this wire. Supports `dialer-proxy`
-  (rejected on `udp`/`faketcp`/`auto`).
+  (rejected on `udp`/`faketcp`/`auto`) and `look: tls`, and rejects
+  UDP-only options (`fec`, `obfs`, `obfs-prefix`, `cc`, `paths > 1`,
+  `mtu`, `window`, `policy`, `calibrate`, `keepalive`, `look: quic`).
 
 ## Build tags & license note
 
