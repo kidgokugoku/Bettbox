@@ -27,12 +27,18 @@ type TsubasaOption struct {
 	Look       string `proxy:"look,omitempty"`
 	LookName   string `proxy:"look-name,omitempty"`
 
-	MTU       int    `proxy:"mtu,omitempty"`
-	Window    string `proxy:"window,omitempty"`
-	Policy    string `proxy:"policy,omitempty"`
-	Calibrate *bool  `proxy:"calibrate,omitempty"`
-	CC        bool   `proxy:"cc,omitempty"`
-	Keepalive int    `proxy:"keepalive,omitempty"`
+	MTU          int    `proxy:"mtu,omitempty"`
+	Window       string `proxy:"window,omitempty"`
+	Policy       string `proxy:"policy,omitempty"`
+	Calibrate    *bool  `proxy:"calibrate,omitempty"`
+	CC           bool   `proxy:"cc,omitempty"`
+	Keepalive    int    `proxy:"keepalive,omitempty"`
+	ConnWindow   string `proxy:"conn-window,omitempty"`
+	MaxRate      string `proxy:"max-rate,omitempty"`
+	Reorder      *bool  `proxy:"reorder,omitempty"`
+	ReorderHold  string `proxy:"reorder-hold,omitempty"`
+	ReorderDepth int    `proxy:"reorder-depth,omitempty"`
+	Hop          string `proxy:"hop,omitempty"`
 
 	TunAddr string `proxy:"tun-addr,omitempty"`
 	DNS     string `proxy:"dns,omitempty"`

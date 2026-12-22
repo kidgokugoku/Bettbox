@@ -91,12 +91,18 @@ type TsubasaOption struct {
 	Look     string `proxy:"look,omitempty"`
 	LookName string `proxy:"look-name,omitempty"`
 
-	MTU       int    `proxy:"mtu,omitempty"`
-	Window    string `proxy:"window,omitempty"`
-	Policy    string `proxy:"policy,omitempty"`
-	Calibrate *bool  `proxy:"calibrate,omitempty"`
-	CC        bool   `proxy:"cc,omitempty"`
-	Keepalive int    `proxy:"keepalive,omitempty"` // seconds
+	MTU          int    `proxy:"mtu,omitempty"`
+	Window       string `proxy:"window,omitempty"`
+	Policy       string `proxy:"policy,omitempty"`
+	Calibrate    *bool  `proxy:"calibrate,omitempty"`
+	CC           bool   `proxy:"cc,omitempty"`
+	Keepalive    int    `proxy:"keepalive,omitempty"` // seconds
+	ConnWindow   string `proxy:"conn-window,omitempty"`
+	MaxRate      string `proxy:"max-rate,omitempty"`
+	Reorder      *bool  `proxy:"reorder,omitempty"`
+	ReorderHold  string `proxy:"reorder-hold,omitempty"`
+	ReorderDepth int    `proxy:"reorder-depth,omitempty"`
+	Hop          string `proxy:"hop,omitempty"`
 
 	// TunAddr is the inner source address for the netstack packet fallback
 	// (IPv4 or "IPv4,IPv6", bare IP or CIDR). Defaults to 10.9.0.2.
@@ -127,10 +133,23 @@ func (w *tsubasaLogWriter) Write(p []byte) (int, error) {
 type tsubasaApp struct {
 	ns   *tsubasanetstack.Originator
 	q    chan []byte
+	wake chan struct{}
 	done <-chan struct{}
 
 	mu    sync.Mutex
 	timer *time.Timer
+}
+
+var _ relay.ReadWaker = (*tsubasaApp)(nil)
+
+func (a *tsubasaApp) WakeRead() {
+	if a.wake == nil {
+		return
+	}
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (a *tsubasaApp) resetTimer(d time.Duration) <-chan time.Time {
@@ -165,6 +184,8 @@ func (a *tsubasaApp) ReadPacket() ([]byte, error) {
 		return nil, context.Canceled
 	case p := <-a.q:
 		return p, nil
+	case <-a.wake:
+		return nil, relay.ErrNoPacket
 	case <-tc:
 		return nil, relay.ErrNoPacket
 	}
@@ -381,6 +402,45 @@ func (o TsubasaOption) relayConfig(psk []byte) (relay.Config, error) {
 	if err != nil {
 		return relay.Config{}, fmt.Errorf("tsubasa: policy: %w", err)
 	}
+	connWin, err := relay.ParseConnWindow(o.ConnWindow)
+	if err != nil {
+		return relay.Config{}, fmt.Errorf("tsubasa: conn-window: %w", err)
+	}
+	maxRate, err := relay.ParseRate(o.MaxRate)
+	if err != nil {
+		return relay.Config{}, fmt.Errorf("tsubasa: max-rate: %w", err)
+	}
+	var reorderHold time.Duration
+	if raw := strings.TrimSpace(o.ReorderHold); raw != "" {
+		reorderHold, err = time.ParseDuration(raw)
+		if err != nil {
+			return relay.Config{}, fmt.Errorf("tsubasa: reorder-hold: %w", err)
+		}
+		if reorderHold < 0 {
+			return relay.Config{}, errors.New("tsubasa: reorder-hold must not be negative")
+		}
+	}
+	var hop time.Duration
+	if raw := strings.TrimSpace(o.Hop); raw != "" {
+		hop, err = time.ParseDuration(raw)
+		if err != nil {
+			return relay.Config{}, fmt.Errorf("tsubasa: hop: %w", err)
+		}
+		if hop < 0 {
+			return relay.Config{}, errors.New("tsubasa: hop must not be negative")
+		}
+	}
+	var inner []netip.Prefix
+	if strings.TrimSpace(o.TunAddr) != "" {
+		v4, v6, err := parseTunAddrs(o.TunAddr)
+		if err != nil {
+			return relay.Config{}, err
+		}
+		inner = append(inner, netip.PrefixFrom(v4, v4.BitLen()))
+		if v6.IsValid() {
+			inner = append(inner, netip.PrefixFrom(v6, v6.BitLen()))
+		}
+	}
 	mtu := o.MTU
 	if mtu == 0 {
 		mtu = defaultTsubasaMTU
@@ -388,6 +448,10 @@ func (o TsubasaOption) relayConfig(psk []byte) (relay.Config, error) {
 	calibrate := true
 	if o.Calibrate != nil {
 		calibrate = *o.Calibrate
+	}
+	reorder := true
+	if o.Reorder != nil {
+		reorder = *o.Reorder
 	}
 	cfg := relay.Config{
 		PSK:       psk,
@@ -400,13 +464,19 @@ func (o TsubasaOption) relayConfig(psk []byte) (relay.Config, error) {
 			MaxGen:  16,
 			HARQ:    true,
 		},
-		CC:         o.CC,
-		Obfs:       o.Obfs,
-		ObfsPrefix: o.ObfsPrefix,
-		Look:       o.Look,
-		LookName:   o.LookName,
-		Reorder:    true,
-		Paths:      o.Paths,
+		CC:           o.CC,
+		Inner:        inner,
+		Obfs:         o.Obfs,
+		ObfsPrefix:   o.ObfsPrefix,
+		Look:         o.Look,
+		LookName:     o.LookName,
+		Reorder:      reorder,
+		ReorderHold:  reorderHold,
+		ReorderDepth: o.ReorderDepth,
+		Paths:        o.Paths,
+		Hop:          hop,
+		ConnWindow:   connWin,
+		MaxRate:      maxRate,
 	}
 	cfg.Measure = cfg.CC
 	if cfg.Obfs && cfg.ObfsPrefix == "" {
@@ -448,6 +518,9 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 	if option.Paths < 0 {
 		return nil, errors.New("tsubasa: paths must not be negative")
 	}
+	if option.ReorderDepth < 0 {
+		return nil, errors.New("tsubasa: reorder-depth must not be negative")
+	}
 	if option.Transport == "faketcp" || option.Transport == "auto" {
 		if !fakeTCPSupported() {
 			return nil, fmt.Errorf("tsubasa: transport %q is only supported on Linux and Windows", option.Transport)
@@ -476,6 +549,18 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 			return nil, errors.New("tsubasa: calibrate is not supported with transport: tcp")
 		case option.Keepalive != 0:
 			return nil, errors.New("tsubasa: keepalive is not supported with transport: tcp")
+		case option.ConnWindow != "":
+			return nil, errors.New("tsubasa: conn-window is not supported with transport: tcp")
+		case option.MaxRate != "":
+			return nil, errors.New("tsubasa: max-rate is not supported with transport: tcp")
+		case option.Reorder != nil:
+			return nil, errors.New("tsubasa: reorder is not supported with transport: tcp")
+		case option.ReorderHold != "":
+			return nil, errors.New("tsubasa: reorder-hold is not supported with transport: tcp")
+		case option.ReorderDepth != 0:
+			return nil, errors.New("tsubasa: reorder-depth is not supported with transport: tcp")
+		case option.Hop != "":
+			return nil, errors.New("tsubasa: hop is not supported with transport: tcp")
 		case option.Look == "quic":
 			return nil, errors.New("tsubasa: look \"quic\" is not supported with transport: tcp")
 		}
@@ -721,7 +806,7 @@ func (t *Tsubasa) initAndStart(s *tsubasaSession) {
 		origin.Run(s.ctx)
 	}()
 
-	app := &tsubasaApp{ns: origin, q: q, done: s.ctx.Done()}
+	app := &tsubasaApp{ns: origin, q: q, wake: make(chan struct{}, 1), done: s.ctx.Done()}
 	s.app = app
 
 	if opt.Transport == "tcp" {

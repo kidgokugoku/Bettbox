@@ -2,9 +2,11 @@
 
 Adds a `type: tsubasa` outbound to the vendored mihomo core
 (`core/Clash.Meta/adapter/outbound/tsubasa.go`), using
-[tsubasa](https://github.com/AFK-in-RL/tsubasa) `v1.301.1`
-(FEC packet-loss recovery, multipath, handshake camouflage) the same
-way the official yamabiko client does.
+[tsubasa](https://github.com/AFK-in-RL/tsubasa) `v1.310.29` (generation 310,
+**wire protocol version 2**) (FEC packet-loss recovery, multipath, handshake
+camouflage) the same way the official yamabiko client does. Both client and
+server must be upgraded together: `310.x` cannot establish a session with
+`<= 301.01`.
 
 ## Node config
 
@@ -23,7 +25,14 @@ proxies:
     # tcp-insecure: false            # requires tcp-sni
     # obfs: true                     # must match server setting
     # look: quic                     # quic (UDP) | tls (faketcp/tcp) + look-name
-    # tun-addr: 10.211.76.2/24       # packet fallback inner addr (IPv4 or IPv4,IPv6; default 10.9.0.2)
+    # conn-window: 32M               # optional, stream connection receive window (e.g. 32M, 64M; >= 256K)
+    # max-rate: 100M                 # optional, stream wire send rate cap (e.g. 100M)
+    # reorder: true                  # optional, resequence received packets (default true)
+    # reorder-hold: 40ms             # optional, max hold for a missing packet (default 40ms)
+    # reorder-depth: 256             # optional, reorder buffer slots 0..65536 (0 = default 256)
+    # hop: 10m                       # optional, session hop interval duration
+    # cc: false                      # optional, unified path rate control (paces datagrams at measured rate)
+    # tun-addr: 10.211.76.2/24       # packet fallback inner addr (IPv4 or IPv4,IPv6; default 10.9.0.2); announced on handshake when set
     # dns: 1.1.1.1                   # packet fallback IPv4 DNS resolver (default 1.1.1.1)
 rules:
   - MATCH,tsubasa-test
@@ -59,13 +68,19 @@ at it, and `tun-addr` must match the server's tunnel subnet.
   global socket hooks/defaults, so configs combining them with those
   routing constraints are rejected. On `auto`, if the initial UDP
   handshake does not complete within 10s, the client falls back to
-  `faketcp`.
+  `faketcp`; once connected, tsubasa 310's throughput-trial state
+  machine switches between UDP and fake-TCP when loss occurs, confirms
+  the faster wire, and periodically re-checks.
+- `cc`: uses tsubasa 310's unified path rate control (shared accounting
+  and pacing for streams and application datagrams).
 - `tcp`: IP packets over a TCP/TLS connection via netstack. Works
   where UDP is blocked, but TCP-over-TCP can degrade badly on lossy
   paths; streams are not used on this wire. Supports `dialer-proxy`
   (rejected on `udp`/`faketcp`/`auto`) and `look: tls`, and rejects
   UDP-only options (`fec`, `obfs`, `obfs-prefix`, `cc`, `paths > 1`,
-  `mtu`, `window`, `policy`, `calibrate`, `keepalive`, `look: quic`).
+  `mtu`, `window`, `policy`, `calibrate`, `keepalive`, `conn-window`,
+  `max-rate`, `reorder`, `reorder-hold`, `reorder-depth`, `hop`,
+  `look: quic`).
 
 ## Build tags & license note
 

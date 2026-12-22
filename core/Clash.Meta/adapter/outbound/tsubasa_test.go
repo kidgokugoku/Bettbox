@@ -224,6 +224,23 @@ func TestNewTsubasaValidation(t *testing.T) {
 		{"policy on tcp", base(func(o *TsubasaOption) { o.Transport = "tcp"; o.Policy = "auto" })},
 		{"calibrate on tcp", base(func(o *TsubasaOption) { b := false; o.Transport = "tcp"; o.Calibrate = &b })},
 		{"keepalive on tcp", base(func(o *TsubasaOption) { o.Transport = "tcp"; o.Keepalive = 10 })},
+		{"bad conn-window unit", base(func(o *TsubasaOption) { o.ConnWindow = "64" })},
+		{"conn-window too small", base(func(o *TsubasaOption) { o.ConnWindow = "128K" })},
+		{"negative conn-window", base(func(o *TsubasaOption) { o.ConnWindow = "-1M" })},
+		{"bad max-rate unit", base(func(o *TsubasaOption) { o.MaxRate = "100" })},
+		{"negative max-rate", base(func(o *TsubasaOption) { o.MaxRate = "-10M" })},
+		{"bad reorder-hold", base(func(o *TsubasaOption) { o.ReorderHold = "bogus" })},
+		{"negative reorder-hold", base(func(o *TsubasaOption) { o.ReorderHold = "-5ms" })},
+		{"negative reorder-depth", base(func(o *TsubasaOption) { o.ReorderDepth = -1 })},
+		{"excessive reorder-depth", base(func(o *TsubasaOption) { o.ReorderDepth = 65537 })},
+		{"bad hop", base(func(o *TsubasaOption) { o.Hop = "bogus" })},
+		{"negative hop", base(func(o *TsubasaOption) { o.Hop = "-1s" })},
+		{"conn-window on tcp", base(func(o *TsubasaOption) { o.Transport = "tcp"; o.ConnWindow = "64M" })},
+		{"max-rate on tcp", base(func(o *TsubasaOption) { o.Transport = "tcp"; o.MaxRate = "100M" })},
+		{"reorder on tcp", base(func(o *TsubasaOption) { b := false; o.Transport = "tcp"; o.Reorder = &b })},
+		{"reorder-hold on tcp", base(func(o *TsubasaOption) { o.Transport = "tcp"; o.ReorderHold = "30ms" })},
+		{"reorder-depth on tcp", base(func(o *TsubasaOption) { o.Transport = "tcp"; o.ReorderDepth = 512 })},
+		{"hop on tcp", base(func(o *TsubasaOption) { o.Transport = "tcp"; o.Hop = "10m" })},
 		{"look quic on tcp", base(func(o *TsubasaOption) { o.Transport = "tcp"; o.Look = "quic"; o.LookName = "example.com" })},
 		{"paths on faketcp", base(func(o *TsubasaOption) { o.Transport = "faketcp"; o.Paths = 2 })},
 		{"obfs and look", base(func(o *TsubasaOption) { o.Obfs = true; o.Look = "quic"; o.LookName = "example.com" })},
@@ -248,6 +265,15 @@ func TestNewTsubasaValidation(t *testing.T) {
 		{"default udp", base(nil)},
 		{"bare tun-addr", base(func(o *TsubasaOption) { o.TunAddr = "10.211.76.2" })},
 		{"dual cidr tun-addr", base(func(o *TsubasaOption) { o.TunAddr = "10.211.76.2/24,fd00::2/64"; o.DNS = "8.8.8.8" })},
+		{"v310 udp options", base(func(o *TsubasaOption) {
+			b := false
+			o.ConnWindow = "64M"
+			o.MaxRate = "100M"
+			o.Reorder = &b
+			o.ReorderHold = "30ms"
+			o.ReorderDepth = 512
+			o.Hop = "10m"
+		})},
 		{"tcp with dialer-proxy and tls look", base(func(o *TsubasaOption) {
 			o.Transport = "tcp"
 			o.DialerProxy = "hop"
@@ -266,6 +292,108 @@ func TestNewTsubasaValidation(t *testing.T) {
 			}
 			_ = adapter.Close()
 		})
+	}
+}
+
+func TestTsubasaRelayConfig310(t *testing.T) {
+	psk := make([]byte, 32)
+	reorderFalse := false
+
+	t.Run("empty tun-addr leaves Inner empty and defaults reorder true", func(t *testing.T) {
+		cfg, err := (TsubasaOption{Password: "p"}).relayConfig(psk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Inner) != 0 {
+			t.Fatalf("expected empty Inner, got %v", cfg.Inner)
+		}
+		if !cfg.Reorder {
+			t.Fatal("expected Reorder default true")
+		}
+	})
+
+	t.Run("ipv4 tun-addr and new fields propagate", func(t *testing.T) {
+		cfg, err := (TsubasaOption{
+			Password:     "p",
+			TunAddr:      "10.211.76.2/24",
+			ConnWindow:   "64M",
+			MaxRate:      "100M",
+			Reorder:      &reorderFalse,
+			ReorderHold:  "30ms",
+			ReorderDepth: 512,
+			Hop:          "10m",
+		}).relayConfig(psk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Inner) != 1 || cfg.Inner[0] != netip.MustParsePrefix("10.211.76.2/32") {
+			t.Fatalf("unexpected Inner: %v", cfg.Inner)
+		}
+		if cfg.ConnWindow != 64<<20 {
+			t.Fatalf("ConnWindow=%d, want %d", cfg.ConnWindow, uint64(64<<20))
+		}
+		if cfg.MaxRate != 100_000_000 {
+			t.Fatalf("MaxRate=%d, want 100000000", cfg.MaxRate)
+		}
+		if cfg.Reorder {
+			t.Fatal("expected Reorder=false")
+		}
+		if cfg.ReorderHold != 30*time.Millisecond {
+			t.Fatalf("ReorderHold=%v, want 30ms", cfg.ReorderHold)
+		}
+		if cfg.ReorderDepth != 512 {
+			t.Fatalf("ReorderDepth=%d, want 512", cfg.ReorderDepth)
+		}
+		if cfg.Hop != 10*time.Minute {
+			t.Fatalf("Hop=%v, want 10m", cfg.Hop)
+		}
+	})
+
+	t.Run("dual-stack tun-addr populates v4 and v6 Inner prefixes", func(t *testing.T) {
+		cfg, err := (TsubasaOption{
+			Password: "p",
+			TunAddr:  "10.211.76.2/24,fd00::2/64",
+		}).relayConfig(psk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Inner) != 2 ||
+			cfg.Inner[0] != netip.MustParsePrefix("10.211.76.2/32") ||
+			cfg.Inner[1] != netip.MustParsePrefix("fd00::2/128") {
+			t.Fatalf("unexpected Inner: %v", cfg.Inner)
+		}
+	})
+}
+
+func TestTsubasaAppWakeRead(t *testing.T) {
+	done := make(chan struct{})
+	defer close(done)
+	app := &tsubasaApp{
+		q:    make(chan []byte),
+		wake: make(chan struct{}, 1),
+		done: done,
+	}
+	defer app.Close()
+
+	errCh := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := app.ReadPacket()
+		errCh <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	app.WakeRead()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, relay.ErrNoPacket) {
+			t.Fatalf("expected relay.ErrNoPacket, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("WakeRead took too long: %v", elapsed)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("WakeRead did not wake blocked ReadPacket")
 	}
 }
 
