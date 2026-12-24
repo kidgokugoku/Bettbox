@@ -96,7 +96,7 @@ func handleInitClash(paramsString string) bool {
 		ensureLogSubscriber()
 		platform.InitPermissionGuard(params.HomeDir)
 		t.StartIPv6Monitor(func() {
-			syncRunningTunInet6()
+			syncRunningTun()
 			checkTunForwarding()
 		})
 	}

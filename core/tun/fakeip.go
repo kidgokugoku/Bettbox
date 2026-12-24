@@ -1,7 +1,9 @@
 package tun
 
 import (
+	"net"
 	"net/netip"
+	"slices"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/config"
@@ -9,6 +11,30 @@ import (
 	rulesCommon "github.com/metacubex/mihomo/rules/common"
 	"go4.org/netipx"
 )
+
+type BaseRoutes struct {
+	RouteAddress             []netip.Prefix
+	RouteExcludeAddress      []netip.Prefix
+	Inet4RouteAddress        []netip.Prefix
+	Inet6RouteAddress        []netip.Prefix
+	Inet4RouteExcludeAddress []netip.Prefix
+	Inet6RouteExcludeAddress []netip.Prefix
+}
+
+func SnapshotRoutes(cfg *config.Config) BaseRoutes {
+	if cfg == nil || cfg.General == nil {
+		return BaseRoutes{}
+	}
+	tun := &cfg.General.Tun
+	return BaseRoutes{
+		RouteAddress:             slices.Clone(tun.RouteAddress),
+		RouteExcludeAddress:      slices.Clone(tun.RouteExcludeAddress),
+		Inet4RouteAddress:        slices.Clone(tun.Inet4RouteAddress),
+		Inet6RouteAddress:        slices.Clone(tun.Inet6RouteAddress),
+		Inet4RouteExcludeAddress: slices.Clone(tun.Inet4RouteExcludeAddress),
+		Inet6RouteExcludeAddress: slices.Clone(tun.Inet6RouteExcludeAddress),
+	}
+}
 
 func fakeIPPrefixes(cfg *config.Config) []netip.Prefix {
 	dns := cfg.DNS
@@ -46,11 +72,14 @@ func familyRouteSet(is4 bool, lists ...[]netip.Prefix) *netipx.IPSet {
 	return set
 }
 
-func excludeWithoutFakes(excludes []netip.Prefix, fakes []netip.Prefix) []netip.Prefix {
+func subtractPrefixes(prefixes []netip.Prefix, remove []netip.Prefix) []netip.Prefix {
+	if len(prefixes) == 0 || len(remove) == 0 {
+		return prefixes
+	}
 	overlap := false
-	for _, exclude := range excludes {
-		for _, fake := range fakes {
-			if exclude.IsValid() && exclude.Overlaps(fake) {
+	for _, prefix := range prefixes {
+		for _, rem := range remove {
+			if prefix.IsValid() && rem.IsValid() && prefix.Overlaps(rem) {
 				overlap = true
 				break
 			}
@@ -60,22 +89,104 @@ func excludeWithoutFakes(excludes []netip.Prefix, fakes []netip.Prefix) []netip.
 		}
 	}
 	if !overlap {
-		return excludes
+		return prefixes
 	}
 	var builder netipx.IPSetBuilder
-	for _, exclude := range excludes {
-		if exclude.IsValid() {
-			builder.AddPrefix(exclude.Masked())
+	for _, prefix := range prefixes {
+		if prefix.IsValid() {
+			builder.AddPrefix(prefix.Masked())
 		}
 	}
-	for _, fake := range fakes {
-		builder.RemovePrefix(fake)
+	for _, rem := range remove {
+		if rem.IsValid() {
+			builder.RemovePrefix(rem.Masked())
+		}
 	}
 	set, err := builder.IPSet()
 	if err != nil {
-		return excludes
+		return prefixes
 	}
 	return set.Prefixes()
+}
+
+var localConnectedPrefixes = defaultLocalConnectedPrefixes
+
+func defaultLocalConnectedPrefixes(cfg *config.Config) []netip.Prefix {
+	if isAndroid {
+		return nil
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var tunDevice string
+	var tunAddrs []netip.Prefix
+	if cfg != nil && cfg.General != nil {
+		tunDevice = cfg.General.Tun.Device
+		for _, p := range cfg.General.Tun.Inet4Address {
+			if p.IsValid() {
+				tunAddrs = append(tunAddrs, p.Masked())
+			}
+		}
+		for _, p := range cfg.General.Tun.Inet6Address {
+			if p.IsValid() {
+				tunAddrs = append(tunAddrs, p.Masked())
+			}
+		}
+	}
+	var result []netip.Prefix
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagPointToPoint != 0 {
+			continue
+		}
+		if tunDevice != "" && iface.Name == tunDevice {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		var ifacePrefixes []netip.Prefix
+		isTunIface := false
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip, ok := netip.AddrFromSlice(ipNet.IP)
+			if !ok {
+				continue
+			}
+			ip = ip.Unmap()
+			if !ip.IsValid() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+				continue
+			}
+			ones, bits := ipNet.Mask.Size()
+			if ip.Is4() && bits == 128 && ones >= 96 {
+				ones -= 96
+				bits = 32
+			}
+			if ones <= 0 || bits != ip.BitLen() {
+				continue
+			}
+			prefix := netip.PrefixFrom(ip, ones).Masked()
+			for _, tunAddr := range tunAddrs {
+				if prefix.Overlaps(tunAddr) {
+					isTunIface = true
+					break
+				}
+			}
+			if isTunIface {
+				break
+			}
+			ifacePrefixes = append(ifacePrefixes, prefix)
+		}
+		if isTunIface {
+			continue
+		}
+		result = append(result, ifacePrefixes...)
+	}
+	return result
 }
 
 func overlayRulePrefixes(cfg *config.Config) []netip.Prefix {
@@ -121,30 +232,78 @@ func overlayRulePrefixes(cfg *config.Config) []netip.Prefix {
 	return prefixes
 }
 
-func RouteFakeIP(cfg *config.Config) {
-	if cfg == nil || cfg.General == nil {
-		return
+func computeTunRoutes(cfg *config.Config, base BaseRoutes) (routeAddress, routeExclude, inet4Exclude, inet6Exclude []netip.Prefix) {
+	fakes := fakeIPPrefixes(cfg)
+	overlays := overlayRulePrefixes(cfg)
+	if len(overlays) > 0 {
+		if local := localConnectedPrefixes(cfg); len(local) > 0 {
+			overlays = subtractPrefixes(overlays, local)
+		}
 	}
-	prefixes := append(fakeIPPrefixes(cfg), overlayRulePrefixes(cfg)...)
+	prefixes := append(fakes, overlays...)
+
+	routeAddress = slices.Clone(base.RouteAddress)
+	routeExclude = slices.Clone(base.RouteExcludeAddress)
+	inet4Exclude = slices.Clone(base.Inet4RouteExcludeAddress)
+	inet6Exclude = slices.Clone(base.Inet6RouteExcludeAddress)
+
 	if len(prefixes) == 0 {
-		return
+		return routeAddress, routeExclude, inet4Exclude, inet6Exclude
 	}
-	tun := &cfg.General.Tun
-	routeLists := [][]netip.Prefix{tun.RouteAddress}
+	routeLists := [][]netip.Prefix{routeAddress}
 	if !isAndroid {
-		routeLists = append(routeLists, tun.Inet4RouteAddress, tun.Inet6RouteAddress)
+		routeLists = append(routeLists, base.Inet4RouteAddress, base.Inet6RouteAddress)
 	}
 	for _, prefix := range prefixes {
 		set := familyRouteSet(prefix.Addr().Is4(), routeLists...)
 		if set == nil || set.ContainsPrefix(prefix) {
 			continue
 		}
-		tun.RouteAddress = append(append([]netip.Prefix(nil), tun.RouteAddress...), prefix)
-		routeLists[0] = tun.RouteAddress
+		routeAddress = append(routeAddress, prefix)
+		routeLists[0] = routeAddress
 	}
-	tun.RouteExcludeAddress = excludeWithoutFakes(tun.RouteExcludeAddress, prefixes)
+	routeExclude = subtractPrefixes(routeExclude, prefixes)
 	if !isAndroid {
-		tun.Inet4RouteExcludeAddress = excludeWithoutFakes(tun.Inet4RouteExcludeAddress, prefixes)
-		tun.Inet6RouteExcludeAddress = excludeWithoutFakes(tun.Inet6RouteExcludeAddress, prefixes)
+		inet4Exclude = subtractPrefixes(inet4Exclude, prefixes)
+		inet6Exclude = subtractPrefixes(inet6Exclude, prefixes)
 	}
+	return routeAddress, routeExclude, inet4Exclude, inet6Exclude
+}
+
+func ApplyRoutes(cfg *config.Config, base BaseRoutes) {
+	if cfg == nil || cfg.General == nil {
+		return
+	}
+	routeAddress, routeExclude, inet4Exclude, inet6Exclude := computeTunRoutes(cfg, base)
+	tun := &cfg.General.Tun
+	tun.RouteAddress = routeAddress
+	tun.RouteExcludeAddress = routeExclude
+	if !isAndroid {
+		tun.Inet4RouteExcludeAddress = inet4Exclude
+		tun.Inet6RouteExcludeAddress = inet6Exclude
+	}
+}
+
+func SyncRoutes(cfg *config.Config, base BaseRoutes) bool {
+	if isAndroid || cfg == nil || cfg.General == nil {
+		return false
+	}
+	routeAddress, routeExclude, inet4Exclude, inet6Exclude := computeTunRoutes(cfg, base)
+	tun := &cfg.General.Tun
+	changed := !slices.Equal(CloneSortedPrefixes(tun.RouteAddress), CloneSortedPrefixes(routeAddress)) ||
+		!slices.Equal(CloneSortedPrefixes(tun.RouteExcludeAddress), CloneSortedPrefixes(routeExclude)) ||
+		!slices.Equal(CloneSortedPrefixes(tun.Inet4RouteExcludeAddress), CloneSortedPrefixes(inet4Exclude)) ||
+		!slices.Equal(CloneSortedPrefixes(tun.Inet6RouteExcludeAddress), CloneSortedPrefixes(inet6Exclude))
+	if !changed {
+		return false
+	}
+	tun.RouteAddress = routeAddress
+	tun.RouteExcludeAddress = routeExclude
+	tun.Inet4RouteExcludeAddress = inet4Exclude
+	tun.Inet6RouteExcludeAddress = inet6Exclude
+	return true
+}
+
+func RouteFakeIP(cfg *config.Config) {
+	ApplyRoutes(cfg, SnapshotRoutes(cfg))
 }

@@ -15,6 +15,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -44,13 +45,14 @@ import (
 const healthCheckStartHold = 5 * time.Second
 
 var (
-	currentConfig    *config.Config
-	currentTunInet6  []netip.Prefix
-	currentRawConfig *config.RawConfig
-	version          = 0
-	isRunning        = false
-	runLock          sync.Mutex
-	asyncDelaySlots  = make(chan struct{}, 50)
+	currentConfig        *config.Config
+	currentTunInet6      []netip.Prefix
+	currentTunBaseRoutes t.BaseRoutes
+	currentRawConfig     *config.RawConfig
+	version              = 0
+	isRunning            = false
+	runLock              sync.Mutex
+	asyncDelaySlots      = make(chan struct{}, 50)
 )
 
 func getExternalProvidersRaw() map[string]cp.Provider {
@@ -158,24 +160,32 @@ func updateListeners() {
 	if runtime.GOOS != "android" {
 		if general.Tun.Enable {
 			t.SyncInet6(currentConfig, currentTunInet6)
+			t.SyncRoutes(currentConfig, currentTunBaseRoutes)
 		}
 		listener.ReCreateTun(general.Tun, tunnel.Tunnel)
 	}
 }
 
-func syncRunningTunInet6() {
+func syncRunningTun() {
 	runLock.Lock()
 	defer runLock.Unlock()
 	if !isRunning || currentConfig == nil || !currentConfig.General.Tun.Enable {
 		return
 	}
-	if !t.SyncInet6(currentConfig, currentTunInet6) {
+	inet6Changed := t.SyncInet6(currentConfig, currentTunInet6)
+	routesChanged := t.SyncRoutes(currentConfig, currentTunBaseRoutes)
+	if !inet6Changed && !routesChanged {
 		return
 	}
-	if len(currentConfig.General.Tun.Inet6Address) > 0 {
-		log.Infoln("[APP] Outbound IPv6 became available, recreating TUN")
-	} else {
-		log.Infoln("[APP] Outbound IPv6 became unavailable, recreating TUN")
+	if inet6Changed {
+		if len(currentConfig.General.Tun.Inet6Address) > 0 {
+			log.Infoln("[APP] Outbound IPv6 became available, recreating TUN")
+		} else {
+			log.Infoln("[APP] Outbound IPv6 became unavailable, recreating TUN")
+		}
+	}
+	if routesChanged {
+		log.Infoln("[APP] Local interface routes changed, recreating TUN")
 	}
 	listener.ReCreateTun(currentConfig.General.Tun, tunnel.Tunnel)
 }
@@ -336,8 +346,10 @@ func updateConfig(params *UpdateParams) {
 		}
 		general.Tun.Device = *params.Tun.Device
 		general.Tun.RouteAddress = *params.Tun.RouteAddress
+		currentTunBaseRoutes.RouteAddress = slices.Clone(*params.Tun.RouteAddress)
 		if params.Tun.RouteExcludeAddress != nil {
 			general.Tun.RouteExcludeAddress = *params.Tun.RouteExcludeAddress
+			currentTunBaseRoutes.RouteExcludeAddress = slices.Clone(*params.Tun.RouteExcludeAddress)
 		}
 		if params.Tun.StrictRoute != nil {
 			general.Tun.StrictRoute = *params.Tun.StrictRoute
@@ -348,7 +360,7 @@ func updateConfig(params *UpdateParams) {
 		general.Tun.DNSHijack = *params.Tun.DNSHijack
 		general.Tun.Stack = *params.Tun.Stack
 		general.Tun.DisableICMPForwarding = *params.Tun.DisableICMPForwarding
-		t.RouteFakeIP(currentConfig)
+		t.ApplyRoutes(currentConfig, currentTunBaseRoutes)
 	}
 
 	updateListeners()
@@ -449,13 +461,14 @@ func residentRawConfig(raw *config.RawConfig) *config.RawConfig {
 }
 
 type preparedSetup struct {
-	key      string
-	rawCfg   *config.RawConfig
-	cfg      *config.Config
-	global   string
-	tunInet6 []netip.Prefix
-	expire   time.Time
-	reused   bool
+	key           string
+	rawCfg        *config.RawConfig
+	cfg           *config.Config
+	global        string
+	tunInet6      []netip.Prefix
+	tunBaseRoutes t.BaseRoutes
+	expire        time.Time
+	reused        bool
 }
 
 var (
@@ -562,8 +575,9 @@ func prepareSetup(params *profile.SetupParams) (*preparedSetup, error) {
 	if err != nil {
 		return nil, err
 	}
-	t.RouteFakeIP(cfg)
-	return &preparedSetup{key: key, rawCfg: rawCfg, cfg: cfg, global: global, tunInet6: tunInet6}, nil
+	tunBaseRoutes := t.SnapshotRoutes(cfg)
+	t.ApplyRoutes(cfg, tunBaseRoutes)
+	return &preparedSetup{key: key, rawCfg: rawCfg, cfg: cfg, global: global, tunInet6: tunInet6, tunBaseRoutes: tunBaseRoutes}, nil
 }
 
 func setupConfig(params *profile.SetupParams) (global string, err error) {
@@ -594,6 +608,7 @@ func setupConfig(params *profile.SetupParams) (global string, err error) {
 	currentRawConfig = residentRawConfig(prepared.rawCfg)
 	geoDataLock.Unlock()
 	currentTunInet6 = prepared.tunInet6
+	currentTunBaseRoutes = prepared.tunBaseRoutes
 	rememberGroupNows(nil)
 	invalidateSmartPick()
 	if !isRunning {
