@@ -2,7 +2,7 @@
 
 Adds a `type: tsubasa` outbound to the vendored mihomo core
 (`core/Clash.Meta/adapter/outbound/tsubasa.go`), using
-[tsubasa](https://github.com/AFK-in-RL/tsubasa) `v1.310.29` (generation 310,
+[tsubasa](https://github.com/AFK-in-RL/tsubasa) `v1.310.34` (generation 310,
 **wire protocol version 2**) (FEC packet-loss recovery, multipath, handshake
 camouflage) the same way the official yamabiko client does. Both client and
 server must be upgraded together: `310.x` cannot establish a session with
